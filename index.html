@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>QA Hygiene System</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        :root { --primary: #007bff; --success: #28a745; --danger: #dc3545; }
+        body { font-family: 'Segoe UI', sans-serif; background: #f4f7f6; display: flex; flex-direction: column; align-items: center; padding: 50px; }
+        
+        /* Điều hướng chính */
+        .menu-card { background: white; padding: 30px; border-radius: 15px; shadow: 0 4px 6px rgba(0,0,0,0.1); display: flex; gap: 20px; }
+        button { padding: 15px 25px; border: none; border-radius: 8px; cursor: pointer; color: white; font-weight: bold; transition: 0.3s; }
+        .btn-check { background: var(--primary); }
+        .btn-dash { background: var(--success); }
+
+        /* Cấu trúc Modal */
+        .modal { display: none; position: fixed; z-index: 1; left: 0; top: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); }
+        .modal-content { background: white; margin: 5% auto; padding: 20px; border-radius: 12px; width: 90%; max-width: 500px; position: relative; }
+        .close { position: absolute; right: 20px; top: 10px; font-size: 28px; cursor: pointer; }
+
+        /* Thành phần bên trong Modal */
+        #video { width: 100%; border-radius: 8px; margin-bottom: 10px; }
+        #canvas { display: none; }
+        .status-select { width: 100%; padding: 10px; margin: 10px 0; }
+    </style>
+</head>
+<body>
+
+    <h1>Hệ thống Giám sát Vệ sinh QA</h1>
+    
+    <div class="menu-card">
+        <button class="btn-check" onclick="openModal('modalInput')">📸 Bắt đầu Kiểm tra</button>
+        <button class="btn-dash" onclick="openModal('modalReport')">📊 Xem Dashboard</button>
+    </div>
+
+    <div id="modalInput" class="modal">
+        <div class="modal-content">
+            <span class="close" onclick="closeModal('modalInput')">&times;</span>
+            <h3>Kiểm tra Vệ sinh</h3>
+            <video id="video" autoplay playsinline></video>
+            <button class="btn-check" style="width:100%" onclick="takePhoto()">Chụp ảnh thực tế</button>
+            <canvas id="canvas"></canvas>
+            <img id="preview" style="width:100px; margin-top:10px; display:none;">
+            
+            <select id="area" class="status-select">
+                <option value="Line_A">Dây chuyền A</option>
+                <option value="Line_B">Dây chuyền B</option>
+                <option value="Warehouse">Kho thành phẩm</option>
+            </select>
+
+            <select id="status" class="status-select">
+                <option value="1">Đạt (Sạch sẽ)</option>
+                <option value="0">Không đạt (Cần xử lý)</option>
+            </select>
+            <button class="btn-dash" style="width:100%" onclick="submitData()">Gửi báo cáo Real-time</button>
+        </div>
+    </div>
+
+    <div id="modalReport" class="modal">
+        <div class="modal-content" style="max-width: 800px;">
+            <span class="close" onclick="closeModal('modalReport')">&times;</span>
+            <h3>Mức độ Tuân thủ Toàn xưởng</h3>
+            <canvas id="complianceChart"></canvas>
+            <div style="margin-top:20px;">
+                <p>Khu vực rủi ro cao: <strong style="color:var(--danger)">Kho thành phẩm (65%)</strong></p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // 1. Nhúng thư viện Supabase
+        import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js/+esm'
+
+        const SUPABASE_URL = 'https://jmuaazwlpjjcjotugjzz.supabase.co'
+        const SUPABASE_KEY = 'sb_publishable_jJU0gpP4FkscIbv1eIxIWg_Omxe12py'
+        const supabase = createClient(SUPABASE_URL, SUPABASE_KEY)
+
+        // 2. Hàm gửi dữ liệu từ Mobile (Dành cho QA đi kiểm tra)
+        async function submitData() {
+            const area = new URLSearchParams(window.location.search).get('id') || "Chưa xác định";
+            const status = document.getElementById('status').value;
+            const fileInput = document.getElementById('canvas').toDataURL('image/png');
+
+            // Chuyển Base64 sang Blob để upload
+            const blob = await (await fetch(fileInput)).blob();
+            const fileName = `${Date.now()}.png`;
+
+            // A. Upload ảnh lên Storage
+            const { data: imgData } = await supabase.storage
+                .from('qa-images')
+                .upload(fileName, blob);
+
+            const imageUrl = `${SUPABASE_URL}/storage/v1/object/public/qa-images/${fileName}`;
+
+            // B. Lưu thông tin vào Database
+            await supabase.from('inspections').insert([
+                { area: area, status: parseInt(status), image_url: imageUrl }
+            ]);
+
+            alert("Báo cáo thành công!");
+            closeModal('modalInput');
+        }
+
+        // 3. Lắng nghe Real-time (Dành cho Dashboard)
+        function listenRealtime() {
+            // Mỗi khi có dòng mới được chèn vào bảng 'inspections'
+            supabase
+                .channel('schema-db-changes')
+                .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'inspections' }, 
+                payload => {
+                    console.log('Có dữ liệu mới!', payload.new);
+                    refreshDashboard(); // Gọi hàm cập nhật biểu đồ
+                })
+                .subscribe();
+        }
+
+        async function refreshDashboard() {
+            const { data } = await supabase.from('inspections').select('*');
+            const cleanCount = data.filter(i => i.status === 1).length;
+            const rate = (cleanCount / data.length) * 100;
+            
+            // Cập nhật Chart.js (Giả sử bạn đã khởi tạo complianceChart)
+            complianceChart.data.datasets[0].data.push(rate);
+            complianceChart.data.labels.push(new Date().toLocaleTimeString());
+            complianceChart.update();
+        }
+    </script>
+</body>
+</html>
